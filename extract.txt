@@ -1,16 +1,16 @@
 HOW TO REPRODUCE
 1. Install Node and Playwright. Provide a helper, ga6.mjs, whose openGa6() returns { browser, context, page }
    signed in and showing the GA6 page (the helper is private and is not included here).
-2. Save the script below as work/extract.mjs and create a report-repo folder next to work.
-3. While the question is open, run: node work/extract.mjs
-4. It opens the chart, hovers each date, reads the tooltip's digit image, decodes each digit by matching
-   its 5x7 bitmap, and writes report-repo/report.json.
-5. Compare work/sheet.png (enlarged tooltip images) with report.json.
+2. Save the script below as work/extract2.mjs and create a report-repo folder next to work.
+3. While the question is open, run: node work/extract2.mjs
+4. It opens the chart, selects each week, hovers each bar, reads the tooltip's digit image, decodes each digit
+   by matching its 5x7 bitmap, and writes report-repo/report.json. It stops if a date or digit is not recognised.
+5. Compare work/sheet2.png (enlarged tooltip images) with report.json.
 
-SCRIPT: work/extract.mjs
+SCRIPT: work/extract2.mjs
 
-// Hover every point on the chart, capture the tooltip's digit image, and
-// build an enlarged contact sheet plus a text dump of each distinct digit glyph.
+// Hover every bar in every week, capture each tooltip's digit image, and decode
+// the digits by exact bitmap matching. Writes report.json and a contact sheet.
 import { openGa6 } from '../ga6.mjs';
 import fs from 'fs';
 
@@ -21,18 +21,22 @@ const href = await link.evaluate(a => a.href);
 const p = await context.newPage();
 await p.goto(href, { waitUntil: 'load' });
 const assignment = (await p.locator('code').first().innerText()).trim();
-const count = await p.locator('#dates button').count();
-const box = await p.locator('canvas').boundingBox();
+const weeks = await p.locator('#range option').evaluateAll(os => os.map(o => o.value));
 const rows = [];
-for (let i = 0; i < count; i++) {
-  const x = box.x + (70 + (i * 780) / count) * (box.width / 840);
-  await p.mouse.move(x, box.y + box.height / 2);
-  const img = p.locator('#tooltip img');
-  await img.waitFor();
-  const text = await p.locator('#tooltip').innerText();
-  rows.push({ label: text.match(/D\d+/)[0], src: await img.getAttribute('src') });
+for (const week of weeks.length ? weeks : [null]) {
+  if (week !== null) await p.locator('#range').selectOption(week);
+  const labels = await p.locator('#dates button').allInnerTexts();
+  const box = await p.locator('canvas').boundingBox();
+  for (let i = 0; i < labels.length; i++) {
+    const x = box.x + (70 + (i * 780) / labels.length) * (box.width / 840);
+    await p.mouse.move(x, box.y + box.height / 2);
+    const tip = await p.locator('#tooltip').innerText();
+    const label = tip.match(/D\d+/)?.[0];
+    if (label !== labels[i]) throw new Error(`Expected ${labels[i]}, tooltip says ${tip}`);
+    rows.push({ label, src: await p.locator('#tooltip img').getAttribute('src') });
+  }
 }
-// Decode each image, split it into glyphs at blank columns, and name distinct glyphs.
+// Decode each image and split it into glyphs at blank columns.
 const decoded = await p.evaluate(async rows => {
   const out = [];
   for (const r of rows) {
@@ -40,8 +44,7 @@ const decoded = await p.evaluate(async rows => {
     const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
     const g = c.getContext('2d'); g.drawImage(im, 0, 0);
     const d = g.getImageData(0, 0, c.width, c.height).data;
-    const bg = d[0];
-    const on = (x, y) => Math.abs(d[(y * c.width + x) * 4] - bg) > 100;
+    const on = (x, y) => Math.abs(d[(y * c.width + x) * 4] - d[0]) > 100;
     const glyphs = []; let start = -1;
     for (let x = 0; x <= c.width; x++) {
       let ink = false;
@@ -53,16 +56,10 @@ const decoded = await p.evaluate(async rows => {
         glyphs.push(lines.filter(l => l.includes('#')).join('\n')); start = -1;
       }
     }
-    out.push({ label: r.label, w: c.width, h: c.height, glyphs });
+    out.push({ label: r.label, glyphs });
   }
   return out;
 }, rows);
-const names = new Map();
-for (const r of decoded) {
-  const ids = r.glyphs.map(g => { if (!names.has(g)) names.set(g, String.fromCharCode(65 + names.size)); return names.get(g); });
-  console.log(r.label, `${r.w}x${r.h}`, ids.join(' '));
-}
-for (const [g, id] of names) console.log(`\nGlyph ${id}\n${g}`);
 // Each glyph is a 5x7 bitmap font (the "1" is 3 wide) scaled 3x: sample every third pixel and look it up.
 const FONT = {
   '.###./#...#/#..##/#.#.#/##..#/#...#/.###.': 0,
@@ -80,15 +77,16 @@ const shrink = g => g.split('\n').filter((_, i) => i % 3 === 1).map(l => [...l].
 const values = {};
 for (const r of decoded) {
   const digits = r.glyphs.map(g => FONT[shrink(g)]);
-  if (digits.includes(undefined)) throw new Error('Unknown glyph in ' + r.label);
+  if (!digits.length || digits.includes(undefined)) throw new Error('Unknown glyph in ' + r.label + '\n' + r.glyphs.join('\n\n'));
+  if (r.label in values) throw new Error('Duplicate date ' + r.label);
   values[r.label] = Number(digits.join(''));
 }
-if (Object.keys(values).length !== count) throw new Error('Missing dates');
-console.log('assignment', assignment, 'dates', count);
+const n = Object.keys(values).length;
+if (n !== 12) throw new Error(`Expected 12 dates, got ${n}`);
 const report = JSON.stringify({ assignment, values }, null, 2) + '\n';
 fs.writeFileSync('report-repo/report.json', report);
 console.log(report);
 const sheet = await context.newPage();
 await sheet.setContent(`<body style="background:#fff;font:28px sans-serif;display:grid;grid-template-columns:1fr 1fr;gap:10px">${rows.map(r => `<div>${r.label} <img src="${r.src}" style="width:384px;image-rendering:pixelated;vertical-align:middle"></div>`).join('')}</body>`);
-await sheet.screenshot({ path: 'work/sheet.png', fullPage: true });
+await sheet.screenshot({ path: 'work/sheet2.png', fullPage: true });
 await browser.close();
